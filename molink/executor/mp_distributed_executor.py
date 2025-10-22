@@ -34,15 +34,26 @@ from typing import Optional
 import multiprocessing as mp
 import molink.distributed.parallel_state as P
 
+from molink.executor.request_tracker import RequestTracker
+from molink.executor.request_tracker import ServerFailureError
+from molink.executor.request_tracker import MoLinkEvent
+import os
+
 mp.set_start_method('spawn', force=True)
 
 class MultiprocessingDeliver(mp.Process):
-    def __init__(self):
+    def __init__(self, initial_peer, pipeline_parallel_size, error_event):
         super().__init__()
         self.process_queue = mp.Queue(maxsize=100)
         self.channel_to_next_server = None
         self.preset_next_server = None
         self.loop = None
+        self.initial_peer = initial_peer
+        self.pipeline_parallel_size = pipeline_parallel_size
+
+        # 异步事件，用于等待新节点加入
+        self.error_event = error_event
+        # while in microbatch condition
 
     def _establish_conn_with_next_server(self, next_server):
         # will be trigger during the ever first run
@@ -85,11 +96,21 @@ class MultiprocessingDeliver(mp.Process):
         
         return emq, grpc_intermediate_tensors
 
-    async def mp_async_transmit(self, bytes_emr, grpc_intermediate_tensors, grpc_metadata, virtual_engine, next_server):
+    async def mp_async_transmit(
+        self,
+        bytes_emr,
+        grpc_intermediate_tensors,
+        grpc_metadata,
+        virtual_engine,
+        next_server
+    ):
         try:
             if self.preset_next_server != next_server:
                 self._establish_conn_with_next_server(next_server)
                 self.preset_next_server = next_server
+                # print(f'self.present_next_server == {self.preset_next_server}, next_server == {next_server}', flush=True)
+            
+            # transmit activation to next server
             grpc_request_data = comm_pb2.GrpcRequestData(
                 execute_model_request=bytes_emr,
                 intermediate_tensors=grpc_intermediate_tensors,
@@ -97,10 +118,14 @@ class MultiprocessingDeliver(mp.Process):
                 virtual_engine=virtual_engine
             )
             stub = comm_pb2_grpc.CommServiceStub(self.channel_to_next_server)
+
             await stub.PushIntermediateTensors(grpc_request_data)
             
+        except grpc.aio._call.AioRpcError as e:
+            raise ServerFailureError(f"Detected Server {next_server} FAILED!")
+        
         except Exception as e:
-            print(f'Async transmit error: {e}')
+            print(f"Meet an {get_color('UNEXPECTED', 'red')} error: {e}", flush=True)
             traceback.print_exc()
 
     def mp_serialize_sampler_outputs(self, pipeline_outputs, virtual_engine):
@@ -122,27 +147,61 @@ class MultiprocessingDeliver(mp.Process):
     async def _async_queue_consumer(self):
         try:
             while True:
+                # finish calculate
                 intermediate_tensors_or_sampler_outputs, execute_model_req, grpc_metadata, virtual_engine, next_server, push_type = await self.loop.run_in_executor(
                     None, 
                     self.process_queue.get
                 )
-
+                # send to next server
                 if push_type == 'next':
                     bytes_emr, grpc_intermediate_tensors = self.mp_serialize_intermediate_tensors(intermediate_tensors_or_sampler_outputs,\
                                                                                                 execute_model_req)
-                    asyncio.create_task(
-                        self.mp_async_transmit(bytes_emr, grpc_intermediate_tensors, grpc_metadata, virtual_engine, next_server)
-                    )
+                    
+                    print('running a iteration', flush=True)
+                    time.sleep(1)
+
+                    try:
+                        task = asyncio.create_task(
+                            self.mp_async_transmit(bytes_emr, grpc_intermediate_tensors, grpc_metadata, virtual_engine, next_server)
+                        )
+                        await task
+                    except ServerFailureError as e:
+                        # 设置event，通知executor
+                        self.error_event.set(f'{e}')
+
+                    # asyncio.create_task(
+                    #         self.mp_async_transmit(bytes_emr, grpc_intermediate_tensors, grpc_metadata, virtual_engine, next_server)
+                    #     )
+
                     del intermediate_tensors_or_sampler_outputs, grpc_intermediate_tensors
 
                 elif push_type == 'head':
                     grpc_sampler_outputs = self.mp_serialize_sampler_outputs(intermediate_tensors_or_sampler_outputs, virtual_engine)
-                    asyncio.create_task(
+                    task = asyncio.create_task(
                         self.mp_async_return_results(grpc_sampler_outputs, next_server)
                     )
+                    await task
+
 
         except Exception as e:
             print('Encounter the following exception: {}'.format(e))
+            traceback.print_exc()
+
+    async def recovery_next_server(self, intermediate_tensors_cpu, execute_model_req, grpc_metadata, virtual_engine, next_server):
+        bytes_emr, grpc_intermediate_tensors = self.mp_serialize_intermediate_tensors(intermediate_tensors_cpu,\
+                                                                                                execute_model_req)
+                    
+        print('iteration in recovery', flush=True)
+        await asyncio.sleep(1)
+
+        try:
+            task = asyncio.create_task(
+                self.mp_async_transmit(bytes_emr, grpc_intermediate_tensors, grpc_metadata, virtual_engine, next_server)
+            )
+            await task
+
+        except Exception as e:
+            f"{get_color('DISTRIBUTED SERVICE INFO', 'red')}: Meet an unexpected error when recovery! System TERMINATED!"
             traceback.print_exc()
 
     def mp_deliver_loop(self):
@@ -194,7 +253,14 @@ class MolinkMultiprocessingDistributedExecutor(MultiprocessingDistributedExecuto
         self.stub_list = []
         self.use_dht = False
 
+        self.error_event = MoLinkEvent()
+        self.new_server_event = MoLinkEvent()
+        self.tracker = RequestTracker(self.parallel_config.pipeline_parallel_size)
+
         self._init_executor()
+
+        asyncio.create_task(self.handle_server_failure())
+
 
     def _init_executor(self) -> None:
         # Create the parallel GPU workers.
@@ -297,9 +363,9 @@ class MolinkMultiprocessingDistributedExecutor(MultiprocessingDistributedExecuto
             grpc_info = f'{self.dht_node.ip}:{self.dht_node.node_info.grpc_port}'
             dht_info = f'{self.dht_node.ip}:{self.dht_node.node_info.dht_port}'
 
-            print("DISTRIBUTED SERVICE INFO: MoLink gRPC server works at {}, ".format(grpc_info))
-            print("DISTRIBUTED SERVICE INFO: MoLink DHT server works at {}".format(dht_info))
-            print("DISTRIBUTED SERVICE INFO: If this is the first node of the swarm, you can copy the DHT INFO as the initial peer of following nodes")
+            print(f"{get_color('DISTRIBUTED SERVICE INFO', 'green')}: MoLink gRPC server works at {grpc_info}, ")
+            print(f"{get_color('DISTRIBUTED SERVICE INFO', 'green')}: MoLink DHT server works at {dht_info}")
+            print(f"{get_color('DISTRIBUTED SERVICE INFO', 'green')}: If this is the first node of the swarm, you can copy the DHT INFO as the initial peer of following nodes")
 
         else:
             port = find_unbind_port(50051, 'tcp')
@@ -307,8 +373,8 @@ class MolinkMultiprocessingDistributedExecutor(MultiprocessingDistributedExecuto
             node_ip = extract_ip()
             self.ip = node_ip
             grpc_info = f'{self.ip}:{self.grpc_port}'
-            print("DISTRIBUTED SERVICE INFO: MoLink gRPC server works at {}, ".format(grpc_info))
-            print("DISTRIBUTED SERVICE INFO: If this is the first node of the swarm, you can copy the GRPC INFO as the initial peer of following nodes")
+            print(f"{get_color('DISTRIBUTED SERVICE INFO', 'green')}: MoLink gRPC server works at {grpc_info}, ")
+            print(f"{get_color('DISTRIBUTED SERVICE INFO', 'green')}: If this is the first node of the swarm, you can copy the GRPC INFO as the initial peer of following nodes")
             
             if initial_peer is not None and initial_peer != '': 
                 stub = comm_pb2_grpc.CommServiceStub(aio.insecure_channel(initial_peer))
@@ -317,6 +383,7 @@ class MolinkMultiprocessingDistributedExecutor(MultiprocessingDistributedExecuto
                     start_layer = start_layer,
                     end_layer = end_layer,
                 )
+                
                 asyncio.create_task(stub_join_pipeline(stub, node_info))
             else:
                 # this is the head node
@@ -325,7 +392,7 @@ class MolinkMultiprocessingDistributedExecutor(MultiprocessingDistributedExecuto
 
         self.grpc_server.add_insecure_port('[::]:{}'.format(port))
         asyncio.create_task(self._start_grpc_server())
-        self.mp_deliver = MultiprocessingDeliver()
+        self.mp_deliver = MultiprocessingDeliver(initial_peer, self.parallel_config.pipeline_parallel_size, self.error_event)
         self.mp_deliver.start()
         
     async def _start_grpc_server(self):
@@ -340,7 +407,6 @@ class MolinkMultiprocessingDistributedExecutor(MultiprocessingDistributedExecuto
     def create_stubs(self, server_list):
         self.preset_server_list = server_list
         self.stub_list = [comm_pb2_grpc.CommServiceStub(aio.insecure_channel(server)) for server in server_list]
-
 
     async def execute_model_async(
             self,
@@ -357,6 +423,7 @@ class MolinkMultiprocessingDistributedExecutor(MultiprocessingDistributedExecuto
             traceback.print_exc()
 
         # Only the driver worker returns the sampling results.
+        
         return await self._driver_execute_model_async(execute_model_req)
 
     async def _driver_execute_model_async(
@@ -415,7 +482,6 @@ class MolinkMultiprocessingDistributedExecutor(MultiprocessingDistributedExecuto
                     asyncio.create_task(call_stub(stub, trigger_request)))
                 
             results = await self.comm_handler.output_queue[virtual_engine].get()
-
             return results
         
         except Exception as e:
@@ -454,12 +520,87 @@ class MolinkMultiprocessingDistributedExecutor(MultiprocessingDistributedExecuto
             # thus this process would be overlapped with the valuable computation
 
             execute_model_req.async_callback = None
+
+            # put into deliver queue
+            self.tracker.update(copy.deepcopy(intermediate_tensors_cpu), copy.deepcopy(execute_model_req), grpc_metadata, virtual_engine)
+
             self.mp_deliver.process_queue.put_nowait((intermediate_tensors_cpu, execute_model_req, grpc_metadata, \
                                                      virtual_engine, next_server, 'next'))
 
         except Exception as e:
             print(f'Exception in executing_head_server: {e}')
             traceback.print_exc()
+    
+    def update_server_list(self, replace: bool, new_node: comm_pb2.NodeInfo):
+        # 从 comm_handler 获取最新的节点信息
+        grpc_metadata = get_grpc_metadata(f'{self.ip}:{self.grpc_port}', self.comm_handler.node_info_dict)
+        server_list = grpc_metadata.get('server_list', [])
+        print(f"here: create_stubs: {server_list}", flush=True)
+        self.create_stubs(server_list)
+        self.preset_next_server = self.preset_server_list[((self.preset_server_list.index(f"{self.ip}:50051") + 1) % len(self.preset_server_list))]
+
+        # 是否有节点被替换?
+        if replace:
+            # 替换 --> 判断是否进入故障恢复流程
+            self.new_server_event.set(f"get new server:{new_node.ip} [{new_node.start_layer}:{new_node.end_layer}]")
+            print(f'pipeline update: {self.preset_server_list}', flush=True)
+        else:
+            # 无替换 --> 流水线初始化过程
+            print(f'pipeline initial update: {self.preset_server_list}', flush=True)
+
+    async def handle_server_failure(self):
+        '''NOTE
+        如果长时间没恢复出现asyncio.exceptions.TimeoutError
+        修改/usr/local/lib/python3.10/dist-packages/vllm/engine/async_llm_engine.py第31行
+        ENGINE_ITERATION_TIMEOUT_S = envs.VLLM_ENGINE_ITERATION_TIMEOUT_S --> ENGINE_ITERATION_TIMEOUT_S = None
+        '''
+        # os.environ["VLLM_ENGINE_ITERATION_TIMEOUT_S"] = '300'
+        while True:
+            await asyncio.sleep(1)
+            if self.error_event.is_set():
+                # Check if the event is set
+                print(f"{get_color('DISTRIBUTED SERVICE INFO', 'red')}: {self.error_event.get_message()}", flush=True)
+                print(f"{get_color('DISTRIBUTED SERVICE INFO', 'yellow')}: Waiting for a new server.", flush=True)
+                # todo 未来增加head节点通知k8s中的master，要求分配新pod
+                self.new_server_event.clear()
+
+                wait_time = 0
+                while(True):
+                    await asyncio.sleep(1)
+                    wait_time += 1
+                    if self.new_server_event.is_set():
+                        print(f"{get_color('DISTRIBUTED SERVICE INFO', 'yellow')}: {self.new_server_event.get_message()}", flush=True)
+                        print(f"{get_color('DISTRIBUTED SERVICE INFO', 'yellow')}: Start to recover!", flush=True)
+                        # 真实恢复流程
+                        print(f"{get_color('DISTRIBUTED SERVICE INFO', 'yellow')}: Get activation from cache...", flush=True)
+                        pipeline_info = self.tracker.get_data()
+                        print(f"{get_color('DISTRIBUTED SERVICE INFO', 'yellow')}: Transmit activation to next server...", flush=True)
+                        for pipe in pipeline_info:
+                            await self.mp_deliver.recovery_next_server(pipe['intermediate_tensors_cpu'],\
+                                                                      pipe['execute_model_req'],\
+                                                                      pipe['grpc_metadata'],\
+                                                                      pipe['virtual_engine'], self.preset_next_server)
+
+                            print(f"self.stub_list == {self.stub_list}")
+                            next_server_stub = self.stub_list[1]
+                            trigger_request = comm_pb2.GrpcTriggerRequest(virtual_engine = pipe['virtual_engine'])
+                            try:
+                                await call_stub(next_server_stub, trigger_request)
+                            except grpc.aio.AioRpcError as e:
+                                if e.code() == grpc.StatusCode.CANCELLED:
+                                    print("[recovery] trigger cancelled by peer", flush=True)
+                                else:
+                                    print(f"[recovery] trigger rpc error: {e.code().name} {e.details()}", flush=True)
+                                    raise
+
+                            print(f"{get_color('DISTRIBUTED SERVICE INFO', 'green')}: Recovery success! Continue to calculate!", flush=True)
+
+                        self.new_server_event.clear()
+                        self.error_event.clear()
+                        break
+                    elif wait_time % 10 == 0:
+                        print(f"{get_color('DISTRIBUTED SERVICE INFO', 'yellow')}: Keep waiting...({wait_time}s)", flush=True)
+
 
 async def call_stub(stub, trigger_request):
     return await stub.ExecutingWorkerStep(trigger_request)
@@ -474,3 +615,13 @@ def get_grpc_metadata(head_ip, node_info_dict: dict):
     pipeline_info.update({'head' : head_ip})
     pipeline_info.update({'server_list' : sorted_ips})
     return pipeline_info
+
+
+def get_color(message: str, color: str):
+    if color == 'red':
+        message = f"\033[31m{message}\033[0m"
+    elif color == 'green':
+        message = f"\033[32m{message}\033[0m"
+    elif color == 'yellow':
+        message = f"\033[33m{message}\033[0m"
+    return message

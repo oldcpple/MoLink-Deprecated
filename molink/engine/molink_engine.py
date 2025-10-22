@@ -268,3 +268,7 @@ class MolinkEngine(AsyncLLMEngine):
             autodl_worker_num = engine_args.autodl_worker_num,
         )
         return engine
+
+    # async def engine_step(self, virtual_engine: int) -> bool:
+    #     print('hello\n\n\n\n\\n\n\n')
+    #     return super().engine_step(virtual_engine)

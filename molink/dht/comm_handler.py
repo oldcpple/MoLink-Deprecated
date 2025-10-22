@@ -32,13 +32,26 @@ class CommService(comm_pb2_grpc.CommService):
             node_ip = request.ip
             start_layer = request.start_layer
             end_layer = request.end_layer
-            self.node_pool.append({'ip':node_ip, 'start_layer':start_layer, 'end_layer':end_layer})
-            self.node_info_dict.update({node_ip : start_layer})
-            return comm_pb2.GrpcResponseData(res = 1)
-        
+            replace = False
+            
+            # 检查并更新 node_pool 和 node_info_dict 中是否已有相同的 start_layer 和 end_layer
+            for idx, node in enumerate(self.node_pool):
+                if node['start_layer'] == start_layer and node['end_layer'] == end_layer:
+                    self.node_pool.pop(idx)
+                    self.node_info_dict.pop(node['ip'])
+                    replace = True
+                    break
+                
+            self.node_pool.append({'ip': node_ip, 'start_layer': start_layer, 'end_layer': end_layer})
+            self.node_info_dict[node_ip] = start_layer
+            self.bind_executor.update_server_list(replace, request)
+
+            return comm_pb2.GrpcResponseData(res=1)
+    
         except Exception as e:
-            print('Encounter the following exception: {}'.format(e))
+            print(f'Encounter the following exception: {e}')
             traceback.print_exc()
+
 
 
     async def PushIntermediateTensors(self, request: comm_pb2.GrpcRequestData, context: aio.ServicerContext):
